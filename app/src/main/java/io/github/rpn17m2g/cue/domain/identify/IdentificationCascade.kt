@@ -154,7 +154,7 @@ class IdentificationCascade(
                     usedFingerprint = true,
                     fingerprintTried = true,
                     fingerprintKeyRejected = keyRejected,
-                    trustMatch = forceFingerprint,
+                    replaceEmbeddedTags = forceFingerprint,
                 )
             }
         }
@@ -240,25 +240,22 @@ class IdentificationCascade(
         usedFingerprint: Boolean,
         fingerprintTried: Boolean = false,
         fingerprintKeyRejected: Boolean = false,
-        /**
-         * A manual fingerprint run trusts the provider over the text seed, so
-         * OCR-read fields are cleared before merging. Otherwise the merge
-         * keeps the (possibly wrong) on-screen title and the fingerprint only
-         * fills the blanks.
-         */
-        trustMatch: Boolean = false,
+        replaceEmbeddedTags: Boolean = false,
     ): IdentificationOutcome {
-        val baseTag = if (trustMatch) seed.tag.withoutOcrFields(seed.sources) else seed.tag
-        val baseSources = if (trustMatch) {
-            seed.sources.filterValues { it != IdentificationSource.OCR_LATIN && it != IdentificationSource.OCR_HEBREW }
-        } else {
-            seed.sources
-        }
+        // An accepted match is the answer, not a suggestion next to the seed
+        // that found it: it replaces OCR readings and manual corrections
+        // alike. A "Check this" match merges conservatively instead, so the
+        // draft only changes once the user confirms it with Apply.
+        val accepted = ranked.firstOrNull()
+            ?.let { Confidence.tier(it.score) == ConfidenceTier.ACCEPTED }
+            ?: false
         val merged = MetadataMerger.merge(
-            base = baseTag,
+            base = seed.tag,
             matches = ranked,
             baseSource = seed.defaultSource,
-            baseFieldSources = baseSources,
+            baseFieldSources = seed.sources,
+            replaceWithMatch = accepted,
+            replaceEmbeddedTags = replaceEmbeddedTags,
         )
         return IdentificationOutcome(
             tag = merged.tag,
@@ -270,21 +267,6 @@ class IdentificationCascade(
             fingerprintKeyRejected = fingerprintKeyRejected,
             fingerprintTried = fingerprintTried,
             bestMatch = ranked.firstOrNull(),
-        )
-    }
-
-    private fun TagDraft.withoutOcrFields(
-        sources: Map<TagField, IdentificationSource>,
-    ): TagDraft {
-        fun ocr(field: TagField): Boolean {
-            val source = sources[field] ?: return false
-            return source == IdentificationSource.OCR_LATIN || source == IdentificationSource.OCR_HEBREW
-        }
-        return copy(
-            title = if (ocr(TagField.TITLE)) "" else title,
-            artist = if (ocr(TagField.ARTIST)) "" else artist,
-            album = if (ocr(TagField.ALBUM)) "" else album,
-            albumArtist = if (ocr(TagField.ALBUM_ARTIST)) "" else albumArtist,
         )
     }
 

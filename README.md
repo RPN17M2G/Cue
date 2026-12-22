@@ -24,7 +24,11 @@ Android 12+, English and Hebrew with full RTL.
   through AcoustID, then iTunes and MusicBrainz lookups. Audio identification is
   fully free: AcoustID needs no account beyond the free application key. If a
   scan picks the wrong script, "Re-run text scan" re-reads the frames
-  automatically or as English or Hebrew text.
+  automatically or as English or Hebrew text. Correcting the title or artist
+  and searching again, re-running the text scan, or using the fingerprint
+  applies an accepted match over the text it was found from; a low-confidence
+  "Check this" match waits for Apply, which writes its metadata into the
+  fields once you have checked it is the right song.
 - **Track details** — after a confident match, Cue fills in lyrics (LRCLIB),
   BPM, ReplayGain and ISRC (Deezer) and the MusicBrainz IDs. Only empty fields
   are filled; a failure never blocks the save.

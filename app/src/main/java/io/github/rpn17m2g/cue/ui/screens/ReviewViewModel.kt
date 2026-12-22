@@ -12,8 +12,11 @@ import io.github.rpn17m2g.cue.di.AppContainer
 import io.github.rpn17m2g.cue.domain.identify.ArtworkPolicy
 import io.github.rpn17m2g.cue.domain.identify.Confidence
 import io.github.rpn17m2g.cue.domain.identify.ConfidenceTier
+import io.github.rpn17m2g.cue.domain.identify.IdentificationDraftMerger
+import io.github.rpn17m2g.cue.domain.identify.IdentificationIntent
 import io.github.rpn17m2g.cue.domain.identify.LookupSeed
 import io.github.rpn17m2g.cue.domain.identify.SongIdentification
+import io.github.rpn17m2g.cue.domain.metadata.MetadataMerger
 import io.github.rpn17m2g.cue.domain.metadata.TagField
 import io.github.rpn17m2g.cue.domain.model.Artwork
 import io.github.rpn17m2g.cue.domain.model.IdentificationSource
@@ -63,6 +66,8 @@ data class ReviewUiState(
     val alternatives: List<MetadataMatch> = emptyList(),
     val matched: MetadataMatch? = null,
     val flaggedFields: Set<TagField> = emptySet(),
+    /** A low-confidence match is waiting for the user to check it and tap Apply. */
+    val matchAwaitingConfirmation: Boolean = false,
     val deleteSource: Boolean = false,
     /** Only meaningful for a writable MP3 with a trim. */
     val replaceOriginal: Boolean = true,
@@ -146,6 +151,16 @@ class ReviewViewModel(
     /** The URL this app applied by itself, so a retry may replace that cover. */
     private var autoArtworkUrl: String? = null
 
+    /**
+     * Whether the current cover is the user's own choice, as opposed to one an
+     * identification result supplied. Only the user's cover is protected from
+     * being replaced or dropped when the song changes.
+     */
+    private var artworkChosenByUser = false
+
+    /** Whether the current cover came from an identification result. */
+    private var artworkFromIdentification = false
+
     private val editedFields = mutableSetOf<TagField>()
 
     /** Whether each field was already edited when its inline editor opened. */
@@ -220,7 +235,11 @@ class ReviewViewModel(
     fun updateDraft(field: TagField, transform: (TagDraft) -> TagDraft) {
         editedFields += field
         // A cover the user touched is theirs; automatic replacement stops here.
-        if (field == TagField.ARTWORK) autoArtworkUrl = null
+        if (field == TagField.ARTWORK) {
+            autoArtworkUrl = null
+            artworkChosenByUser = true
+            artworkFromIdentification = false
+        }
         _state.update { current ->
             current.copy(
                 draft = transform(current.draft),
@@ -306,7 +325,11 @@ class ReviewViewModel(
     }
 
     fun retryIdentification() {
-        startIdentification(forceFingerprint = false, manualQuery = editedQuery())
+        startIdentification(
+            forceFingerprint = false,
+            manualQuery = editedQuery(),
+            intent = IdentificationIntent.SEARCH_AGAIN,
+        )
     }
 
     /**
@@ -321,6 +344,7 @@ class ReviewViewModel(
             forceFingerprint = false,
             manualQuery = null,
             ocrScript = script,
+            intent = IdentificationIntent.RERUN_OCR,
         )
     }
 
@@ -330,7 +354,23 @@ class ReviewViewModel(
      * lookup still runs when the fingerprint has no answer.
      */
     fun fingerprintLookup() {
-        startIdentification(forceFingerprint = true, manualQuery = editedQuery())
+        // The draft text is only a fallback seed here: passing it skips a
+        // pointless OCR re-read, the fingerprint itself is ranked on the
+        // provider's score, and an accepted match replaces the text.
+        startIdentification(
+            forceFingerprint = true,
+            manualQuery = draftQuery(),
+            intent = IdentificationIntent.FINGERPRINT,
+        )
+    }
+
+    /**
+     * The user checked a low-confidence match and confirmed it is correct, so
+     * its metadata is applied and the "Check this" flags clear.
+     */
+    fun confirmMatch() {
+        val match = _state.value.matched ?: return
+        applyMatch(match)
     }
 
     /**
@@ -397,6 +437,7 @@ class ReviewViewModel(
         forceFingerprint: Boolean,
         manualQuery: LookupSeed?,
         ocrScript: OcrScript = OcrScript.AUTO,
+        intent: IdentificationIntent,
     ) {
         if (_state.value.identifying) return
         identifyJob?.cancel()
@@ -405,6 +446,7 @@ class ReviewViewModel(
                 forceFingerprint = forceFingerprint,
                 manualQuery = manualQuery,
                 ocrScript = ocrScript,
+                intent = intent,
             )
         }
     }
@@ -418,8 +460,10 @@ class ReviewViewModel(
      * its release, and sending the old album would pin it as a manual value
      * and stop the match from filling the right one.
      */
-    private fun editedQuery(): LookupSeed? {
-        if (!editedIdentityFields()) return null
+    private fun editedQuery(): LookupSeed? =
+        if (editedIdentityFields()) draftQuery() else null
+
+    private fun draftQuery(): LookupSeed? {
         val draft = _state.value.draft
         val title = draft.title.trim()
         if (title.isEmpty()) return null
@@ -477,110 +521,52 @@ class ReviewViewModel(
         }
     }
 
+    /**
+     * Applies a match the user picked from a list or confirmed with Apply.
+     * Either way the user has checked it, so its metadata replaces the draft
+     * values and any "Check this" flags clear.
+     */
     fun applyMatch(match: MetadataMatch) {
-        // Picking another row replaces the song. A cover this app applied for
-        // the previous match would now be a picture of the wrong record, so it
-        // goes with it; a cover the user chose is never touched.
-        val dropAutoArtwork = match.artwork == null && autoArtworkUrl != null
+        // Picking another row replaces the song. A cover an earlier match
+        // supplied would now be a picture of the wrong record, so it goes with
+        // it; a cover the user chose is never touched.
+        val dropArtwork = match.artwork == null &&
+            artworkFromIdentification &&
+            !artworkChosenByUser
         var appliedFields: Set<TagField> = emptySet()
         _state.update { current ->
-            val sources = current.sources.toMutableMap()
-            val applied = mutableSetOf<TagField>()
-
-            fun text(field: TagField, value: String?, fallback: String): String = when {
-                value.isNullOrBlank() -> fallback
-                else -> {
-                    applied += field
-                    sources[field] = match.source
-                    value
-                }
-            }
-
-            fun optional(field: TagField, value: String?, fallback: String?): String? = when {
-                value.isNullOrBlank() -> fallback
-                else -> {
-                    applied += field
-                    sources[field] = match.source
-                    value
-                }
-            }
-
-            fun <T> optionalValue(field: TagField, value: T?, fallback: T?): T? = when {
-                value == null -> fallback
-                else -> {
-                    applied += field
-                    sources[field] = match.source
-                    value
-                }
-            }
-
-            val draft = current.draft.copy(
-                title = text(TagField.TITLE, match.title, current.draft.title),
-                artist = text(TagField.ARTIST, match.artist, current.draft.artist),
-                album = text(TagField.ALBUM, match.album, current.draft.album),
-                albumArtist = text(
-                    TagField.ALBUM_ARTIST,
-                    match.albumArtist,
-                    current.draft.albumArtist,
-                ),
-                year = optional(TagField.YEAR, match.year, current.draft.year),
-                genre = optional(TagField.GENRE, match.genre, current.draft.genre),
-                trackNumber = optionalValue(
-                    TagField.TRACK_NUMBER,
-                    match.trackNumber,
-                    current.draft.trackNumber,
-                ),
-                artwork = if (dropAutoArtwork) {
-                    null
-                } else {
-                    optionalValue(TagField.ARTWORK, match.artwork, current.draft.artwork)
-                },
-                bpm = optionalValue(TagField.BPM, match.bpm, current.draft.bpm),
-                isrc = optional(TagField.ISRC, match.isrc, current.draft.isrc),
-                label = optional(TagField.LABEL, match.label, current.draft.label),
-                replayGainDb = optionalValue(
-                    TagField.REPLAY_GAIN,
-                    match.replayGainDb,
-                    current.draft.replayGainDb,
-                ),
-                recordingMbid = optional(
-                    TagField.MUSICBRAINZ,
-                    match.recordingMbid,
-                    current.draft.recordingMbid,
-                ),
-                releaseMbid = optional(
-                    TagField.MUSICBRAINZ,
-                    match.releaseMbid,
-                    current.draft.releaseMbid,
-                ),
-                artistMbid = optional(
-                    TagField.MUSICBRAINZ,
-                    match.artistMbid,
-                    current.draft.artistMbid,
-                ),
+            val merged = MetadataMerger.applyMatch(
+                base = current.draft,
+                baseSources = current.sources,
+                // A cover the user chose stays theirs even when the song
+                // changes underneath it.
+                match = if (artworkChosenByUser) match.copy(artwork = null) else match,
+                dropArtwork = dropArtwork,
             )
-            if (dropAutoArtwork) sources.remove(TagField.ARTWORK)
-            appliedFields = applied
-            // Applying a weak candidate is allowed — the user picked it — but
-            // the fields it fills must still ask for a glance.
-            val flagged = if (Confidence.tier(match.score) == ConfidenceTier.ACCEPTED) {
-                current.flaggedFields - applied
-            } else {
-                current.flaggedFields + applied.filter { it in CHECKABLE_FIELDS }
-            }
+            appliedFields = merged.appliedFields
             current.copy(
-                draft = draft,
-                sources = sources,
+                draft = merged.tag,
+                sources = merged.sources,
                 matched = match,
                 alternatives = current.alternatives - match,
                 searchResults = current.searchResults - match,
-                flaggedFields = flagged,
+                flaggedFields = emptySet(),
+                matchAwaitingConfirmation = false,
                 errorRes = null,
                 editedTitleOrArtist = (editedFields + appliedFields).any(::isIdentityField),
             )
         }
         editedFields += appliedFields
-        if (match.artwork != null || dropAutoArtwork) autoArtworkUrl = null
+        when {
+            match.artwork != null && !artworkChosenByUser -> {
+                artworkFromIdentification = true
+                autoArtworkUrl = match.artworkUrl?.takeIf { it.isNotBlank() }
+            }
+            dropArtwork -> {
+                artworkFromIdentification = false
+                autoArtworkUrl = null
+            }
+        }
         if (match.artwork == null) downloadMatchArtwork(match)
     }
 
@@ -591,7 +577,7 @@ class ReviewViewModel(
      */
     private fun downloadMatchArtwork(match: MetadataMatch) {
         val url = match.artworkUrl?.takeIf { it.isNotBlank() } ?: return
-        if (TagField.ARTWORK in editedFields) return
+        if (artworkChosenByUser) return
         viewModelScope.launch {
             val latest = try {
                 container.settingsRepository.settings.first()
@@ -603,8 +589,9 @@ class ReviewViewModel(
             settings = latest
             if (!latest.networkLookups) return@launch
             val artwork = container.artworkRepository.fromUrl(url) ?: return@launch
-            if (TagField.ARTWORK in editedFields) return@launch
+            if (artworkChosenByUser) return@launch
             autoArtworkUrl = url
+            artworkFromIdentification = true
             _state.update { current ->
                 current.copy(
                     draft = current.draft.copy(artwork = artwork),
@@ -781,6 +768,7 @@ class ReviewViewModel(
         forceFingerprint: Boolean = false,
         manualQuery: LookupSeed? = null,
         ocrScript: OcrScript = OcrScript.AUTO,
+        intent: IdentificationIntent = IdentificationIntent.INITIAL,
     ) {
         val input = _state.value.input ?: return
         val generation = ++identifyGeneration
@@ -831,7 +819,11 @@ class ReviewViewModel(
             }
             return
         }
-        applyIdentification(result, preserveOcr = manualQuery != null)
+        applyIdentification(
+            result,
+            preserveOcr = manualQuery != null,
+            intent = intent,
+        )
         applyAutoArtwork(result, generation)
         // The refresh button stays disabled until the cover settles, so a
         // second lookup cannot race the download.
@@ -861,7 +853,7 @@ class ReviewViewModel(
             match = best,
             hasArtwork = _state.value.draft.artwork != null,
             autoAppliedUrl = autoArtworkUrl,
-            artworkEdited = TagField.ARTWORK in editedFields,
+            artworkEdited = artworkChosenByUser,
             networkEnabled = latest.networkLookups,
         ) ?: return
         val artwork = container.artworkRepository.fromUrl(url) ?: return
@@ -869,8 +861,9 @@ class ReviewViewModel(
         // The user may have picked a cover while the download was in flight;
         // their choice wins. Both run on the main dispatcher, so this check and
         // the update cannot interleave with another edit.
-        if (TagField.ARTWORK in editedFields) return
+        if (artworkChosenByUser) return
         autoArtworkUrl = url
+        artworkFromIdentification = true
         _state.update { current ->
             current.copy(
                 draft = current.draft.copy(artwork = artwork),
@@ -879,40 +872,37 @@ class ReviewViewModel(
         }
     }
 
-    private fun applyIdentification(result: SongIdentification, preserveOcr: Boolean = false) {
+    private fun applyIdentification(
+        result: SongIdentification,
+        preserveOcr: Boolean = false,
+        intent: IdentificationIntent,
+    ) {
+        var replacedEditedFields: Set<TagField> = emptySet()
+        var artworkApplied = false
         _state.update { current ->
-            val sources = current.sources.toMutableMap()
-            // Only the fields this run actually took from the provider can be
-            // blamed on it; values kept from an earlier run are not flagged.
-            val applied = mutableSetOf<TagField>()
-            val draft = mergeIdentified(
+            val merged = IdentificationDraftMerger.merge(
                 current = current.draft,
-                identified = result.outcome.tag,
-                identifiedSources = result.outcome.sources,
-                sources = sources,
-                applied = applied,
+                currentSources = current.sources,
+                outcome = result.outcome,
+                editedFields = editedFields,
+                artworkChosenByUser = artworkChosenByUser,
+                intent = intent,
             )
+            replacedEditedFields = merged.replacedEditedFields
+            artworkApplied = TagField.ARTWORK in merged.appliedFields
             val best = result.outcome.bestMatch
                 ?.takeIf { Confidence.tier(it.score) != ConfidenceTier.IGNORED }
-            // A mid-tier match is shown, but the fields it actually filled ask
-            // for a glance. Fields the user edited stay out of the banner.
-            val flagged = if (
-                best != null && Confidence.tier(best.score) == ConfidenceTier.CHECK
-            ) {
-                applied.filterTo(mutableSetOf()) {
-                    it in CHECKABLE_FIELDS && it !in editedFields
-                }
-            } else {
-                emptySet()
-            }
             current.copy(
-                draft = draft,
-                sources = sources,
+                draft = merged.tag,
+                sources = merged.sources,
                 alternatives = result.outcome.alternatives.filter {
                     Confidence.tier(it.score) != ConfidenceTier.IGNORED
                 },
                 matched = best,
-                flaggedFields = flagged,
+                flaggedFields = merged.flaggedFields,
+                matchAwaitingConfirmation = merged.matchAwaitingConfirmation,
+                editedTitleOrArtist = (editedFields - merged.replacedEditedFields)
+                    .any(::isIdentityField),
                 // A manual search skips OCR, so the lines and failure note
                 // already on screen stay valid instead of being wiped.
                 rawOcrLines = if (preserveOcr) current.rawOcrLines else result.outcome.rawOcrLines,
@@ -928,83 +918,11 @@ class ReviewViewModel(
                 trackDurationMs = result.trackDurationMs ?: current.trackDurationMs,
             )
         }
-    }
-
-    private fun mergeIdentified(
-        current: TagDraft,
-        identified: TagDraft,
-        identifiedSources: Map<TagField, IdentificationSource>,
-        sources: MutableMap<TagField, IdentificationSource>,
-        applied: MutableSet<TagField>,
-    ): TagDraft {
-        fun text(field: TagField, currentValue: String, identifiedValue: String): String {
-            if (field in editedFields || identifiedValue.isBlank()) return currentValue
-            identifiedSources[field]?.let { sources[field] = it }
-            applied += field
-            return identifiedValue
+        editedFields -= replacedEditedFields
+        if (artworkApplied) {
+            artworkFromIdentification = true
+            autoArtworkUrl = result.outcome.bestMatch?.artworkUrl?.takeIf { it.isNotBlank() }
         }
-
-        fun optional(field: TagField, currentValue: String?, identifiedValue: String?): String? {
-            if (field in editedFields || identifiedValue.isNullOrBlank()) return currentValue
-            identifiedSources[field]?.let { sources[field] = it }
-            applied += field
-            return identifiedValue
-        }
-
-        fun <T> optionalValue(field: TagField, currentValue: T?, identifiedValue: T?): T? {
-            if (field in editedFields || identifiedValue == null) return currentValue
-            identifiedSources[field]?.let { sources[field] = it }
-            applied += field
-            return identifiedValue
-        }
-
-        val lyricsApplied = TagField.LYRICS !in editedFields &&
-            !identified.lyrics.isNullOrBlank()
-        val syncedLyrics = if (lyricsApplied) identified.syncedLyrics else current.syncedLyrics
-
-        return current.copy(
-            title = text(TagField.TITLE, current.title, identified.title),
-            artist = text(TagField.ARTIST, current.artist, identified.artist),
-            album = text(TagField.ALBUM, current.album, identified.album),
-            albumArtist = text(
-                TagField.ALBUM_ARTIST,
-                current.albumArtist,
-                identified.albumArtist,
-            ),
-            year = optional(TagField.YEAR, current.year, identified.year),
-            genre = optional(TagField.GENRE, current.genre, identified.genre),
-            trackNumber = optionalValue(
-                TagField.TRACK_NUMBER,
-                current.trackNumber,
-                identified.trackNumber,
-            ),
-            artwork = optionalValue(TagField.ARTWORK, current.artwork, identified.artwork),
-            lyrics = optional(TagField.LYRICS, current.lyrics, identified.lyrics),
-            syncedLyrics = syncedLyrics,
-            bpm = optionalValue(TagField.BPM, current.bpm, identified.bpm),
-            isrc = optional(TagField.ISRC, current.isrc, identified.isrc),
-            label = optional(TagField.LABEL, current.label, identified.label),
-            replayGainDb = optionalValue(
-                TagField.REPLAY_GAIN,
-                current.replayGainDb,
-                identified.replayGainDb,
-            ),
-            recordingMbid = optional(
-                TagField.MUSICBRAINZ,
-                current.recordingMbid,
-                identified.recordingMbid,
-            ),
-            releaseMbid = optional(
-                TagField.MUSICBRAINZ,
-                current.releaseMbid,
-                identified.releaseMbid,
-            ),
-            artistMbid = optional(
-                TagField.MUSICBRAINZ,
-                current.artistMbid,
-                identified.artistMbid,
-            ),
-        )
     }
 
     private fun embeddedSources(tag: TagDraft): Map<TagField, IdentificationSource> = buildMap {
@@ -1056,12 +974,6 @@ class ReviewViewModel(
 
     private companion object {
         val YEAR_PATTERN = Regex("""^\d{4}(?:-\d{2}(?:-\d{2})?)?$""")
-        val CHECKABLE_FIELDS = setOf(
-            TagField.TITLE,
-            TagField.ARTIST,
-            TagField.ALBUM,
-            TagField.YEAR,
-        )
     }
 }
 

@@ -7,18 +7,27 @@ import io.github.rpn17m2g.cue.domain.model.TagDraft
 data class TagMergeResult(
     val tag: TagDraft,
     val sources: Map<TagField, IdentificationSource>,
+    /** Fields whose value came from the match rather than from the base draft. */
+    val appliedFields: Set<TagField> = emptySet(),
 )
 
 /**
- * Fills blank draft fields from the highest-scoring match while never
- * overwriting a value the user or an earlier stage already supplied.
+ * Merges a provider match into a draft.
  *
- * A provider match is high confidence when its title similarity is at least
- * [HIGH_CONFIDENCE_SIMILARITY]. If both artists are present, a near-exact title
- * is enough on its own; otherwise the artists must also reach
- * [MIN_ARTIST_SIMILARITY]. A high-confidence match may replace fields currently
- * sourced from OCR, because the online result is more trustworthy than a noisy
- * reading. Manual and embedded-tag values are never replaced.
+ * The default merge is conservative: it fills blanks, and a match that is
+ * plainly the same song as the OCR reading may replace OCR-sourced fields,
+ * because the online result is more trustworthy than a noisy reading. Manual
+ * and embedded-tag values are kept. That is the right behaviour for a match
+ * the user has not yet accepted, such as a low-confidence "Check this" result.
+ *
+ * [merge] with `replaceWithMatch`, and [applyMatch], are for a match that has
+ * been accepted — either it reached the accepted confidence tier, or the user
+ * checked it and tapped Apply. The match then wins over the seed text it was
+ * found from, including a small manual correction that was only ever meant as
+ * a search query. Embedded tags are the file's own data, so they survive an
+ * accepted match unless the caller passes `replaceEmbeddedTags` — the manual
+ * fingerprint run, where the user asked the audio to overrule the file.
+ * Fields the match does not supply keep their base value.
  */
 object MetadataMerger {
 
@@ -31,9 +40,12 @@ object MetadataMerger {
         matches: List<MetadataMatch>,
         baseSource: IdentificationSource = IdentificationSource.MANUAL,
         baseFieldSources: Map<TagField, IdentificationSource> = emptyMap(),
+        replaceWithMatch: Boolean = false,
+        replaceEmbeddedTags: Boolean = false,
     ): TagMergeResult {
         val best = matches.maxByOrNull { it.score }
         val sources = linkedMapOf<TagField, IdentificationSource>()
+        val appliedFields = mutableSetOf<TagField>()
         val highConfidence = best != null && isHighConfidence(base, best)
 
         fun baseSourceOf(field: TagField): IdentificationSource = baseFieldSources[field] ?: baseSource
@@ -47,18 +59,30 @@ object MetadataMerger {
             isBlank: (T) -> Boolean,
             matchValue: T?,
         ): T? {
+            val usableMatch = matchValue?.takeUnless(isBlank)
             if (baseValue != null && !isBlank(baseValue)) {
                 val currentSource = baseSourceOf(field)
-                if (highConfidence && isOcr(currentSource) && matchValue != null && !isBlank(matchValue)) {
+                val matchWins = usableMatch != null &&
+                    (
+                        (
+                            replaceWithMatch &&
+                                (replaceEmbeddedTags ||
+                                    currentSource != IdentificationSource.EMBEDDED_TAGS)
+                            ) ||
+                            (highConfidence && isOcr(currentSource))
+                        )
+                if (matchWins) {
                     sources[field] = matchSource()
-                    return matchValue
+                    appliedFields += field
+                    return usableMatch
                 }
                 sources[field] = currentSource
                 return baseValue
             }
-            if (matchValue != null && !isBlank(matchValue)) {
+            if (usableMatch != null) {
                 sources[field] = matchSource()
-                return matchValue
+                appliedFields += field
+                return usableMatch
             }
             return null
         }
@@ -128,7 +152,83 @@ object MetadataMerger {
                 artistMbid = artistMbid,
             ),
             sources = sources,
+            appliedFields = appliedFields,
         )
+    }
+
+    /**
+     * Applies a match the user picked or confirmed. Unlike [merge], every
+     * field the match supplies replaces the draft value, because choosing the
+     * match is the decision the conservative merge was waiting for.
+     *
+     * [dropArtwork] removes a cover that belonged to the previous match when
+     * this one carries no artwork of its own; a cover the user chose is the
+     * caller's responsibility to protect by passing `false`.
+     */
+    fun applyMatch(
+        base: TagDraft,
+        baseSources: Map<TagField, IdentificationSource>,
+        match: MetadataMatch,
+        dropArtwork: Boolean = false,
+    ): TagMergeResult {
+        val sources = baseSources.toMutableMap()
+        val appliedFields = mutableSetOf<TagField>()
+
+        fun <T> choose(field: TagField, baseValue: T, isBlank: (T) -> Boolean, matchValue: T?): T {
+            val usableMatch = matchValue?.takeUnless(isBlank) ?: return baseValue
+            sources[field] = match.source
+            appliedFields += field
+            return usableMatch
+        }
+
+        val tag = base.copy(
+            title = choose(TagField.TITLE, base.title, String::isBlank, match.title),
+            artist = choose(TagField.ARTIST, base.artist, String::isBlank, match.artist),
+            album = choose(TagField.ALBUM, base.album, String::isBlank, match.album),
+            albumArtist = choose(
+                TagField.ALBUM_ARTIST,
+                base.albumArtist,
+                String::isBlank,
+                match.albumArtist,
+            ),
+            year = choose(TagField.YEAR, base.year, { it.isNullOrBlank() }, match.year),
+            genre = choose(TagField.GENRE, base.genre, { it.isNullOrBlank() }, match.genre),
+            trackNumber = choose(TagField.TRACK_NUMBER, base.trackNumber, { it == null }, match.trackNumber),
+            artwork = if (dropArtwork && match.artwork == null) {
+                sources.remove(TagField.ARTWORK)
+                null
+            } else {
+                choose(TagField.ARTWORK, base.artwork, { it == null }, match.artwork)
+            },
+            bpm = choose(TagField.BPM, base.bpm, { it == null || it <= 0 }, match.bpm),
+            isrc = choose(TagField.ISRC, base.isrc, { it.isNullOrBlank() }, match.isrc),
+            label = choose(TagField.LABEL, base.label, { it.isNullOrBlank() }, match.label),
+            replayGainDb = choose(
+                TagField.REPLAY_GAIN,
+                base.replayGainDb,
+                { it == null },
+                match.replayGainDb,
+            ),
+            recordingMbid = choose(
+                TagField.MUSICBRAINZ,
+                base.recordingMbid,
+                { it.isNullOrBlank() },
+                match.recordingMbid,
+            ),
+            releaseMbid = choose(
+                TagField.MUSICBRAINZ,
+                base.releaseMbid,
+                { it.isNullOrBlank() },
+                match.releaseMbid,
+            ),
+            artistMbid = choose(
+                TagField.MUSICBRAINZ,
+                base.artistMbid,
+                { it.isNullOrBlank() },
+                match.artistMbid,
+            ),
+        )
+        return TagMergeResult(tag = tag, sources = sources, appliedFields = appliedFields)
     }
 
     private fun isHighConfidence(base: TagDraft, match: MetadataMatch): Boolean {

@@ -753,6 +753,118 @@ class IdentificationCascadeTest {
         assertFalse(outcome.usedEmbeddedTags)
     }
 
+    @Test
+    fun `searching again with a small artist correction applies the accepted match`() = runTest {
+        val outcome = cascade(
+            lookup = { listOf(cachedMatch) },
+        ).identify(
+            ocrCandidates = emptyList(),
+            embeddedTags = null,
+            networkEnabled = true,
+            fingerprintEnabled = false,
+            acoustIdConfigured = false,
+            manualQuery = LookupSeed(title = "Get Lucky", artist = "Daft Punkk"),
+        )
+
+        assertEquals("Get Lucky", outcome.tag.title)
+        assertEquals("Daft Punk", outcome.tag.artist)
+        assertEquals("Random Access Memories", outcome.tag.album)
+        assertEquals(IdentificationSource.ITUNES, outcome.sources[TagField.ARTIST])
+    }
+
+    @Test
+    fun `a low confidence search result keeps the corrected text until Apply`() = runTest {
+        val outcome = cascade(
+            lookup = {
+                listOf(
+                    cachedMatch.copy(title = "Get Luck"),
+                )
+            },
+        ).identify(
+            ocrCandidates = emptyList(),
+            embeddedTags = null,
+            networkEnabled = true,
+            fingerprintEnabled = false,
+            acoustIdConfigured = false,
+            manualQuery = LookupSeed(title = "Get Lucky", artist = "Daft Punk"),
+        )
+
+        assertEquals("Get Lucky", outcome.tag.title)
+        assertEquals("Get Luck", outcome.bestMatch?.title)
+        assertEquals(
+            ConfidenceTier.CHECK,
+            outcome.bestMatch?.let { Confidence.tier(it.score) },
+        )
+    }
+
+    @Test
+    fun `manual fingerprint replaces a wrong manual seed when accepted`() = runTest {
+        var lookupCalls = 0
+        val outcome = cascade(
+            lookup = {
+                lookupCalls += 1
+                emptyList()
+            },
+            fingerprintLookup = {
+                FingerprintAttempt(
+                    listOf(
+                        cachedMatch.copy(
+                            score = 0.9,
+                            source = IdentificationSource.FINGERPRINT,
+                        ),
+                    ),
+                )
+            },
+        ).identify(
+            ocrCandidates = emptyList(),
+            embeddedTags = null,
+            networkEnabled = true,
+            fingerprintEnabled = true,
+            acoustIdConfigured = true,
+            forceFingerprint = true,
+            manualQuery = LookupSeed(title = "Wrong Title", artist = "Wrong Artist"),
+        )
+
+        assertEquals(0, lookupCalls)
+        assertTrue(outcome.usedFingerprint)
+        assertEquals("Get Lucky", outcome.tag.title)
+        assertEquals("Daft Punk", outcome.tag.artist)
+        assertEquals(IdentificationSource.FINGERPRINT, outcome.sources[TagField.TITLE])
+    }
+
+    @Test
+    fun `a low confidence fingerprint is offered without replacing the seed`() = runTest {
+        val outcome = cascade(
+            fingerprintLookup = {
+                FingerprintAttempt(
+                    listOf(
+                        cachedMatch.copy(
+                            score = 0.65,
+                            source = IdentificationSource.FINGERPRINT,
+                        ),
+                    ),
+                )
+            },
+        ).identify(
+            ocrCandidates = emptyList(),
+            embeddedTags = null,
+            networkEnabled = true,
+            fingerprintEnabled = true,
+            acoustIdConfigured = true,
+            forceFingerprint = true,
+            manualQuery = LookupSeed(title = "Wrong Title", artist = "Wrong Artist"),
+        )
+
+        assertTrue(outcome.usedFingerprint)
+        assertEquals("Wrong Title", outcome.tag.title)
+        assertEquals("Wrong Artist", outcome.tag.artist)
+        assertEquals("Get Lucky", outcome.bestMatch?.title)
+        assertEquals(
+            ConfidenceTier.CHECK,
+            outcome.bestMatch?.let { Confidence.tier(it.score) },
+        )
+    }
+
     private fun cascade(
         lookup: suspend (LookupSeed) -> List<MetadataMatch> = { emptyList() },
         fingerprintLookup: suspend (FingerprintSeed) -> FingerprintAttempt = { FingerprintAttempt() },
