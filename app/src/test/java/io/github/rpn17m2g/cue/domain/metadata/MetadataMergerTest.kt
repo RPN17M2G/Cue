@@ -251,4 +251,68 @@ class MetadataMergerTest {
         assertEquals(8, result.tag.trackNumber)
         assertTrue(result.sources.containsKey(TagField.TRACK_NUMBER))
     }
+
+    @Test
+    fun `an accepted match replaces the manual seed it was found from`() {
+        val base = TagDraft(title = "Get Lucky", artist = "Daft Punkk", album = "Wrong Album")
+        val match = MetadataMatch(
+            title = "Get Lucky",
+            artist = "Daft Punk",
+            album = "Random Access Memories",
+            source = IdentificationSource.ITUNES,
+            score = 0.9,
+        )
+
+        val result = MetadataMerger.merge(
+            base = base,
+            matches = listOf(match),
+            baseFieldSources = mapOf(
+                TagField.TITLE to IdentificationSource.MANUAL,
+                TagField.ARTIST to IdentificationSource.MANUAL,
+                TagField.ALBUM to IdentificationSource.MANUAL,
+            ),
+            replaceWithMatch = true,
+        )
+
+        assertEquals("Daft Punk", result.tag.artist)
+        assertEquals("Random Access Memories", result.tag.album)
+        assertEquals(IdentificationSource.ITUNES, result.sources[TagField.ARTIST])
+        assertTrue(TagField.ARTIST in result.appliedFields)
+        assertTrue(TagField.ALBUM in result.appliedFields)
+    }
+
+    @Test
+    fun `applying a checked match writes its metadata into the draft`() {
+        val base = TagDraft(
+            title = "Wrong Title",
+            artist = "Wrong Artist",
+            album = "Wrong Album",
+            year = "1999",
+            artwork = Artwork(byteArrayOf(1)),
+        )
+        val match = MetadataMatch(
+            title = "Get Lucky",
+            artist = "Daft Punk",
+            album = "Random Access Memories",
+            source = IdentificationSource.FINGERPRINT,
+            score = 0.65,
+        )
+
+        val result = MetadataMerger.applyMatch(
+            base = base,
+            baseSources = mapOf(TagField.TITLE to IdentificationSource.OCR_LATIN),
+            match = match,
+            dropArtwork = true,
+        )
+
+        assertEquals("Get Lucky", result.tag.title)
+        assertEquals("Daft Punk", result.tag.artist)
+        assertEquals("Random Access Memories", result.tag.album)
+        // Fields the match does not supply keep the draft value.
+        assertEquals("1999", result.tag.year)
+        assertNull(result.tag.artwork)
+        assertEquals(IdentificationSource.FINGERPRINT, result.sources[TagField.TITLE])
+        assertTrue(TagField.TITLE in result.appliedFields)
+        assertTrue(TagField.ALBUM in result.appliedFields)
+    }
 }

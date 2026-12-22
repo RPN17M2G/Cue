@@ -355,6 +355,7 @@ fun ReviewScreen(
                 onOpenSettings = onOpenSettings,
                 onSearch = viewModel::search,
                 onApplyMatch = viewModel::applyMatch,
+                onConfirmMatch = viewModel::confirmMatch,
                 onOpenArtworkPicker = viewModel::openArtworkPicker,
                 onCloseArtworkPicker = viewModel::closeArtworkPicker,
                 onSearchArtwork = viewModel::searchArtwork,
@@ -427,6 +428,7 @@ private fun ReviewContent(
     onOpenSettings: () -> Unit,
     onSearch: (String) -> Unit,
     onApplyMatch: (MetadataMatch) -> Unit,
+    onConfirmMatch: () -> Unit,
     onOpenArtworkPicker: () -> Unit,
     onCloseArtworkPicker: () -> Unit,
     onSearchArtwork: (String) -> Unit,
@@ -479,6 +481,7 @@ private fun ReviewContent(
             onRetry = onRetry,
             onRerunOcr = onRerunOcr,
             onFingerprint = onFingerprint,
+            onConfirmMatch = onConfirmMatch,
             onOpenSettings = onOpenSettings,
             onOpenMatches = { matchesSheet = true },
             onOpenSearch = { searchSheet = true },
@@ -1348,6 +1351,7 @@ private fun IdentificationCard(
     onRetry: () -> Unit,
     onRerunOcr: (OcrScript) -> Unit,
     onFingerprint: () -> Unit,
+    onConfirmMatch: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenMatches: () -> Unit,
     onOpenSearch: () -> Unit,
@@ -1544,6 +1548,18 @@ private fun IdentificationCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            // A low-confidence match is only a suggestion until the user has
+            // checked it. Apply is that check: it writes the match metadata
+            // into the fields and clears the "Check this" flags.
+            if (state.matchAwaitingConfirmation && match != null) {
+                ActionChip(
+                    label = stringResource(R.string.review_apply),
+                    icon = Icons.Default.Check,
+                    enabled = !state.identifying,
+                    prominent = true,
+                    onClick = onConfirmMatch,
+                )
+            }
             if (isVideo) {
                 Box {
                     ActionChip(
