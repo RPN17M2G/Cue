@@ -152,14 +152,13 @@ class ReviewViewModel(
     private var autoArtworkUrl: String? = null
 
     /**
-     * Whether the current cover is the user's own choice, as opposed to one an
-     * identification result supplied. Only the user's cover is protected from
-     * being replaced or dropped when the song changes.
+     * Where the current cover came from. Only the user's own cover is
+     * protected from being replaced or dropped when the song changes; a
+     * cover an identification result supplied goes with that song.
      */
-    private var artworkChosenByUser = false
+    private var artworkOrigin = ArtworkOrigin.NONE
 
-    /** Whether the current cover came from an identification result. */
-    private var artworkFromIdentification = false
+    private val artworkChosenByUser: Boolean get() = artworkOrigin == ArtworkOrigin.USER
 
     private val editedFields = mutableSetOf<TagField>()
 
@@ -237,8 +236,7 @@ class ReviewViewModel(
         // A cover the user touched is theirs; automatic replacement stops here.
         if (field == TagField.ARTWORK) {
             autoArtworkUrl = null
-            artworkChosenByUser = true
-            artworkFromIdentification = false
+            artworkOrigin = ArtworkOrigin.USER
         }
         _state.update { current ->
             current.copy(
@@ -328,7 +326,7 @@ class ReviewViewModel(
         startIdentification(
             forceFingerprint = false,
             manualQuery = editedQuery(),
-            intent = IdentificationIntent.SEARCH_AGAIN,
+            intent = IdentificationIntent.EXPLICIT,
         )
     }
 
@@ -360,7 +358,7 @@ class ReviewViewModel(
         startIdentification(
             forceFingerprint = true,
             manualQuery = draftQuery(),
-            intent = IdentificationIntent.FINGERPRINT,
+            intent = IdentificationIntent.EXPLICIT,
         )
     }
 
@@ -531,8 +529,7 @@ class ReviewViewModel(
         // supplied would now be a picture of the wrong record, so it goes with
         // it; a cover the user chose is never touched.
         val dropArtwork = match.artwork == null &&
-            artworkFromIdentification &&
-            !artworkChosenByUser
+            artworkOrigin == ArtworkOrigin.IDENTIFICATION
         var appliedFields: Set<TagField> = emptySet()
         _state.update { current ->
             val merged = MetadataMerger.applyMatch(
@@ -559,11 +556,11 @@ class ReviewViewModel(
         editedFields += appliedFields
         when {
             match.artwork != null && !artworkChosenByUser -> {
-                artworkFromIdentification = true
+                artworkOrigin = ArtworkOrigin.IDENTIFICATION
                 autoArtworkUrl = match.artworkUrl?.takeIf { it.isNotBlank() }
             }
             dropArtwork -> {
-                artworkFromIdentification = false
+                artworkOrigin = ArtworkOrigin.NONE
                 autoArtworkUrl = null
             }
         }
@@ -591,7 +588,7 @@ class ReviewViewModel(
             val artwork = container.artworkRepository.fromUrl(url) ?: return@launch
             if (artworkChosenByUser) return@launch
             autoArtworkUrl = url
-            artworkFromIdentification = true
+            artworkOrigin = ArtworkOrigin.IDENTIFICATION
             _state.update { current ->
                 current.copy(
                     draft = current.draft.copy(artwork = artwork),
@@ -863,7 +860,7 @@ class ReviewViewModel(
         // the update cannot interleave with another edit.
         if (artworkChosenByUser) return
         autoArtworkUrl = url
-        artworkFromIdentification = true
+        artworkOrigin = ArtworkOrigin.IDENTIFICATION
         _state.update { current ->
             current.copy(
                 draft = current.draft.copy(artwork = artwork),
@@ -889,7 +886,7 @@ class ReviewViewModel(
                 intent = intent,
             )
             replacedEditedFields = merged.replacedEditedFields
-            artworkApplied = TagField.ARTWORK in merged.appliedFields
+            artworkApplied = merged.artworkApplied
             val best = result.outcome.bestMatch
                 ?.takeIf { Confidence.tier(it.score) != ConfidenceTier.IGNORED }
             current.copy(
@@ -920,7 +917,7 @@ class ReviewViewModel(
         }
         editedFields -= replacedEditedFields
         if (artworkApplied) {
-            artworkFromIdentification = true
+            artworkOrigin = ArtworkOrigin.IDENTIFICATION
             autoArtworkUrl = result.outcome.bestMatch?.artworkUrl?.takeIf { it.isNotBlank() }
         }
     }
@@ -1001,3 +998,5 @@ internal fun TagDraft.withField(field: TagField, value: String): TagDraft = when
     TagField.MUSICBRAINZ -> this
     TagField.REPLAY_GAIN -> copy(replayGainDb = value.trim().toDoubleOrNull())
 }
+
+private enum class ArtworkOrigin { NONE, USER, IDENTIFICATION }

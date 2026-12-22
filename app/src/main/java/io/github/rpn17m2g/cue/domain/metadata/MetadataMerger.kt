@@ -48,122 +48,53 @@ object MetadataMerger {
         val appliedFields = mutableSetOf<TagField>()
         val highConfidence = best != null && isHighConfidence(base, best)
 
-        fun baseSourceOf(field: TagField): IdentificationSource = baseFieldSources[field] ?: baseSource
-        fun matchSource(): IdentificationSource = best?.source ?: baseSource
-        fun isOcr(source: IdentificationSource): Boolean =
-            source == IdentificationSource.OCR_LATIN || source == IdentificationSource.OCR_HEBREW
-
-        fun <T> choose(
-            field: TagField,
-            baseValue: T?,
-            isBlank: (T) -> Boolean,
-            matchValue: T?,
-        ): T? {
-            val usableMatch = matchValue?.takeUnless(isBlank)
-            if (baseValue != null && !isBlank(baseValue)) {
-                val currentSource = baseSourceOf(field)
-                val matchWins = usableMatch != null &&
-                    (
-                        (
-                            replaceWithMatch &&
-                                (replaceEmbeddedTags ||
-                                    currentSource != IdentificationSource.EMBEDDED_TAGS)
-                            ) ||
-                            (highConfidence && isOcr(currentSource))
-                        )
-                if (matchWins) {
-                    sources[field] = matchSource()
-                    appliedFields += field
+        fun <T> choose(spec: TagFieldSpec<T>): T? {
+            val baseValue = spec.get(base)
+            val usableMatch = best?.let(spec.fromMatch)?.takeUnless(spec.isBlank)
+            if (baseValue == null || spec.isBlank(baseValue)) {
+                if (usableMatch != null) {
+                    sources[spec.field] = best.source
+                    appliedFields += spec.field
                     return usableMatch
                 }
-                sources[field] = currentSource
-                return baseValue
+                return null
             }
-            if (usableMatch != null) {
-                sources[field] = matchSource()
-                appliedFields += field
+            val currentSource = baseFieldSources[spec.field] ?: baseSource
+            val matchWins = usableMatch != null &&
+                (
+                    (
+                        replaceWithMatch &&
+                            (replaceEmbeddedTags ||
+                                currentSource != IdentificationSource.EMBEDDED_TAGS)
+                        ) ||
+                        (highConfidence && currentSource.isOcr())
+                    )
+            if (matchWins) {
+                sources[spec.field] = best.source
+                appliedFields += spec.field
                 return usableMatch
             }
-            return null
+            sources[spec.field] = currentSource
+            return baseValue
         }
 
-        val title = choose(TagField.TITLE, base.title, String::isBlank, best?.title).orEmpty()
-        val artist = choose(TagField.ARTIST, base.artist, String::isBlank, best?.artist).orEmpty()
-        val album = choose(TagField.ALBUM, base.album, String::isBlank, best?.album).orEmpty()
-        val albumArtist = choose(
-            TagField.ALBUM_ARTIST,
-            base.albumArtist,
-            String::isBlank,
-            best?.albumArtist,
-        ).orEmpty()
-        val year = choose(TagField.YEAR, base.year, String::isBlank, best?.year)
-        val genre = choose(TagField.GENRE, base.genre, String::isBlank, best?.genre)
-        val trackNumber = choose(TagField.TRACK_NUMBER, base.trackNumber, { false }, best?.trackNumber)
-        val artwork = choose(TagField.ARTWORK, base.artwork, { false }, best?.artwork)
-        val lyrics = choose(TagField.LYRICS, base.lyrics, String::isBlank, null)
-        val syncedLyrics = if (lyrics.isNullOrBlank()) null else base.syncedLyrics
-        val bpm = choose(TagField.BPM, base.bpm, { it <= 0 }, best?.bpm)
-        val isrc = choose(TagField.ISRC, base.isrc, String::isBlank, best?.isrc)
-        val label = choose(TagField.LABEL, base.label, String::isBlank, best?.label)
-        val replayGain = choose(
-            TagField.REPLAY_GAIN,
-            base.replayGainDb,
-            { false },
-            best?.replayGainDb,
-        )
-        val recordingMbid = choose(
-            TagField.MUSICBRAINZ,
-            base.recordingMbid,
-            String::isBlank,
-            best?.recordingMbid,
-        )
-        val releaseMbid = choose(
-            TagField.MUSICBRAINZ,
-            base.releaseMbid,
-            String::isBlank,
-            best?.releaseMbid,
-        )
-        val artistMbid = choose(
-            TagField.MUSICBRAINZ,
-            base.artistMbid,
-            String::isBlank,
-            best?.artistMbid,
-        )
+        fun <T> apply(spec: TagFieldSpec<T>, draft: TagDraft): TagDraft =
+            spec.set(draft, choose(spec))
 
-        return TagMergeResult(
-            tag = TagDraft(
-                title = title,
-                artist = artist,
-                album = album,
-                albumArtist = albumArtist,
-                year = year,
-                genre = genre,
-                trackNumber = trackNumber,
-                artwork = artwork,
-                trackTotal = base.trackTotal,
-                lyrics = lyrics,
-                syncedLyrics = syncedLyrics,
-                bpm = bpm,
-                isrc = isrc,
-                label = label,
-                replayGainDb = replayGain,
-                recordingMbid = recordingMbid,
-                releaseMbid = releaseMbid,
-                artistMbid = artistMbid,
-            ),
-            sources = sources,
-            appliedFields = appliedFields,
-        )
+        var tag = base
+        for (spec in TAG_FIELD_SPECS) tag = apply(spec, tag)
+        // Synced lyrics belong to the plain lyrics; without them they are stale.
+        if (tag.lyrics.isNullOrBlank()) tag = tag.copy(syncedLyrics = null)
+        return TagMergeResult(tag = tag, sources = sources, appliedFields = appliedFields)
     }
 
     /**
-     * Applies a match the user picked or confirmed. Unlike [merge], every
-     * field the match supplies replaces the draft value, because choosing the
-     * match is the decision the conservative merge was waiting for.
-     *
-     * [dropArtwork] removes a cover that belonged to the previous match when
-     * this one carries no artwork of its own; a cover the user chose is the
-     * caller's responsibility to protect by passing `false`.
+     * Applies a match the user picked or confirmed: choosing it is the
+     * decision the conservative merge was waiting for, so it replaces even
+     * embedded tags. [dropArtwork] removes a cover that belonged to the
+     * previous match when this one carries none; protecting a cover the user
+     * chose is the caller's job, by passing `false` and a match without
+     * artwork.
      */
     fun applyMatch(
         base: TagDraft,
@@ -171,65 +102,24 @@ object MetadataMerger {
         match: MetadataMatch,
         dropArtwork: Boolean = false,
     ): TagMergeResult {
-        val sources = baseSources.toMutableMap()
-        val appliedFields = mutableSetOf<TagField>()
-
-        fun <T> choose(field: TagField, baseValue: T, isBlank: (T) -> Boolean, matchValue: T?): T {
-            val usableMatch = matchValue?.takeUnless(isBlank) ?: return baseValue
-            sources[field] = match.source
-            appliedFields += field
-            return usableMatch
-        }
-
-        val tag = base.copy(
-            title = choose(TagField.TITLE, base.title, String::isBlank, match.title),
-            artist = choose(TagField.ARTIST, base.artist, String::isBlank, match.artist),
-            album = choose(TagField.ALBUM, base.album, String::isBlank, match.album),
-            albumArtist = choose(
-                TagField.ALBUM_ARTIST,
-                base.albumArtist,
-                String::isBlank,
-                match.albumArtist,
-            ),
-            year = choose(TagField.YEAR, base.year, { it.isNullOrBlank() }, match.year),
-            genre = choose(TagField.GENRE, base.genre, { it.isNullOrBlank() }, match.genre),
-            trackNumber = choose(TagField.TRACK_NUMBER, base.trackNumber, { it == null }, match.trackNumber),
-            artwork = if (dropArtwork && match.artwork == null) {
-                sources.remove(TagField.ARTWORK)
-                null
-            } else {
-                choose(TagField.ARTWORK, base.artwork, { it == null }, match.artwork)
-            },
-            bpm = choose(TagField.BPM, base.bpm, { it == null || it <= 0 }, match.bpm),
-            isrc = choose(TagField.ISRC, base.isrc, { it.isNullOrBlank() }, match.isrc),
-            label = choose(TagField.LABEL, base.label, { it.isNullOrBlank() }, match.label),
-            replayGainDb = choose(
-                TagField.REPLAY_GAIN,
-                base.replayGainDb,
-                { it == null },
-                match.replayGainDb,
-            ),
-            recordingMbid = choose(
-                TagField.MUSICBRAINZ,
-                base.recordingMbid,
-                { it.isNullOrBlank() },
-                match.recordingMbid,
-            ),
-            releaseMbid = choose(
-                TagField.MUSICBRAINZ,
-                base.releaseMbid,
-                { it.isNullOrBlank() },
-                match.releaseMbid,
-            ),
-            artistMbid = choose(
-                TagField.MUSICBRAINZ,
-                base.artistMbid,
-                { it.isNullOrBlank() },
-                match.artistMbid,
-            ),
+        val merged = merge(
+            base = base,
+            matches = listOf(match),
+            baseFieldSources = baseSources,
+            replaceWithMatch = true,
+            replaceEmbeddedTags = true,
         )
-        return TagMergeResult(tag = tag, sources = sources, appliedFields = appliedFields)
+        val sources = (baseSources + merged.sources).toMutableMap()
+        var tag = merged.tag
+        if (dropArtwork && match.artwork == null) {
+            tag = tag.copy(artwork = null)
+            sources.remove(TagField.ARTWORK)
+        }
+        return TagMergeResult(tag = tag, sources = sources, appliedFields = merged.appliedFields)
     }
+
+    private fun IdentificationSource.isOcr(): Boolean =
+        this == IdentificationSource.OCR_LATIN || this == IdentificationSource.OCR_HEBREW
 
     private fun isHighConfidence(base: TagDraft, match: MetadataMatch): Boolean {
         val titleSimilarity = Similarity.textSimilarity(base.title, match.title)

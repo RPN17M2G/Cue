@@ -37,7 +37,7 @@ class IdentificationDraftMergerTest {
             current = current,
             outcome = outcome,
             editedFields = setOf(TagField.ARTIST, TagField.ALBUM),
-            intent = IdentificationIntent.SEARCH_AGAIN,
+            intent = IdentificationIntent.EXPLICIT,
         )
 
         assertEquals("Daft Punk", result.tag.artist)
@@ -66,7 +66,7 @@ class IdentificationDraftMergerTest {
             current = current,
             outcome = outcome,
             editedFields = setOf(TagField.TITLE, TagField.ARTIST),
-            intent = IdentificationIntent.FINGERPRINT,
+            intent = IdentificationIntent.EXPLICIT,
         )
 
         assertEquals("My Title", result.tag.title)
@@ -124,11 +124,10 @@ class IdentificationDraftMergerTest {
             current = current,
             outcome = outcome,
             editedFields = setOf(TagField.TITLE, TagField.ARTIST),
-            intent = IdentificationIntent.SEARCH_AGAIN,
+            intent = IdentificationIntent.EXPLICIT,
         )
 
         assertEquals(current, result.tag)
-        assertTrue(result.appliedFields.isEmpty())
         assertTrue(result.replacedEditedFields.isEmpty())
         assertFalse(result.matchAwaitingConfirmation)
     }
@@ -181,7 +180,7 @@ class IdentificationDraftMergerTest {
             outcome = outcome,
             editedFields = setOf(TagField.TITLE, TagField.ARTWORK, TagField.LYRICS),
             artworkChosenByUser = true,
-            intent = IdentificationIntent.FINGERPRINT,
+            intent = IdentificationIntent.EXPLICIT,
         )
 
         assertEquals("Get Lucky", result.tag.title)
