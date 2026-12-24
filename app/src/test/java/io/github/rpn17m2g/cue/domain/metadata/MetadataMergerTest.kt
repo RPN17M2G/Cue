@@ -231,6 +231,44 @@ class MetadataMergerTest {
     }
 
     @Test
+    fun `explicit override replaces manual and embedded values the match carries`() {
+        val base = TagDraft(
+            title = "Old Tag",
+            artist = "Old Artist",
+            album = "Old Album",
+            genre = "Keep Me",
+        )
+        val match = MetadataMatch(
+            title = "Get Lucky",
+            artist = "Daft Punk",
+            album = "Random Access Memories",
+            source = IdentificationSource.FINGERPRINT,
+            score = 0.6,
+        )
+
+        val result = MetadataMerger.merge(
+            base = base,
+            matches = listOf(match),
+            baseSource = IdentificationSource.MANUAL,
+            baseFieldSources = mapOf(
+                TagField.TITLE to IdentificationSource.MANUAL,
+                TagField.ARTIST to IdentificationSource.EMBEDDED_TAGS,
+                TagField.ALBUM to IdentificationSource.EMBEDDED_TAGS,
+            ),
+            overrideBase = true,
+        )
+
+        assertEquals("Get Lucky", result.tag.title)
+        assertEquals("Daft Punk", result.tag.artist)
+        assertEquals("Random Access Memories", result.tag.album)
+        // The match has no genre, so the base value survives.
+        assertEquals("Keep Me", result.tag.genre)
+        assertEquals(IdentificationSource.FINGERPRINT, result.sources[TagField.TITLE])
+        assertEquals(IdentificationSource.FINGERPRINT, result.sources[TagField.ARTIST])
+        assertEquals(IdentificationSource.FINGERPRINT, result.sources[TagField.ALBUM])
+    }
+
+    @Test
     fun `nullable and numeric fields are filled when blank`() {
         val match = MetadataMatch(
             title = "Get Lucky",

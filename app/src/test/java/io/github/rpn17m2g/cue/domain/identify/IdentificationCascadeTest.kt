@@ -753,6 +753,124 @@ class IdentificationCascadeTest {
         assertFalse(outcome.usedEmbeddedTags)
     }
 
+    @Test
+    fun `manual query match replaces the seed title and an unedited artist`() = runTest {
+        val wrongOcr = OcrCandidate(title = "Wrong Title", artist = "Wrong Artist", score = 1.0)
+
+        val outcome = cascade(lookup = { listOf(cachedMatch) }).identify(
+            ocrCandidates = listOf(wrongOcr),
+            embeddedTags = null,
+            networkEnabled = true,
+            fingerprintEnabled = false,
+            acoustIdConfigured = false,
+            manualQuery = LookupSeed(
+                title = "get lucky",
+                artist = "Wrong Artist",
+            ),
+        )
+
+        assertEquals("Get Lucky", outcome.tag.title)
+        assertEquals("Daft Punk", outcome.tag.artist)
+        assertEquals("Random Access Memories", outcome.tag.album)
+        assertEquals(IdentificationSource.ITUNES, outcome.sources[TagField.TITLE])
+        assertEquals(IdentificationSource.ITUNES, outcome.sources[TagField.ARTIST])
+    }
+
+    @Test
+    fun `manual query keeps the typed artist when the match has none`() = runTest {
+        val matchWithoutArtist = cachedMatch.copy(artist = "")
+
+        val outcome = cascade(lookup = { listOf(matchWithoutArtist) }).identify(
+            ocrCandidates = emptyList(),
+            embeddedTags = null,
+            networkEnabled = true,
+            fingerprintEnabled = false,
+            acoustIdConfigured = false,
+            manualQuery = LookupSeed(title = "Get Lucky", artist = "Daft Punk"),
+        )
+
+        assertEquals("Get Lucky", outcome.tag.title)
+        assertEquals("Daft Punk", outcome.tag.artist)
+        assertEquals(IdentificationSource.MANUAL, outcome.sources[TagField.ARTIST])
+        assertEquals(IdentificationSource.ITUNES, outcome.sources[TagField.ALBUM])
+    }
+
+    @Test
+    fun `manual fingerprint bypasses embedded core tags and replaces them`() = runTest {
+        var lookupCalls = 0
+        var fingerprintCalls = 0
+        val embedded = TagDraft(
+            title = "Old Tag",
+            artist = "Old Artist",
+            album = "Old Album",
+        )
+
+        val outcome = cascade(
+            lookup = {
+                lookupCalls += 1
+                emptyList()
+            },
+            fingerprintLookup = {
+                fingerprintCalls += 1
+                FingerprintAttempt(
+                    listOf(
+                        cachedMatch.copy(
+                            score = 0.9,
+                            source = IdentificationSource.FINGERPRINT,
+                        ),
+                    ),
+                )
+            },
+        ).identify(
+            ocrCandidates = emptyList(),
+            embeddedTags = embedded,
+            networkEnabled = true,
+            fingerprintEnabled = true,
+            acoustIdConfigured = true,
+            forceFingerprint = true,
+        )
+
+        assertEquals(1, fingerprintCalls)
+        assertEquals(0, lookupCalls)
+        assertTrue(outcome.usedFingerprint)
+        assertEquals("Get Lucky", outcome.tag.title)
+        assertEquals("Daft Punk", outcome.tag.artist)
+        assertEquals("Random Access Memories", outcome.tag.album)
+        assertEquals(IdentificationSource.FINGERPRINT, outcome.sources[TagField.TITLE])
+        assertEquals(IdentificationSource.FINGERPRINT, outcome.sources[TagField.ALBUM])
+    }
+
+    @Test
+    fun `explicit rerun is not short circuited by complete embedded tags`() = runTest {
+        var lookupCalls = 0
+        val embedded = TagDraft(
+            title = "Get Lucky",
+            artist = "Daft Punk",
+            album = "Old Album",
+        )
+
+        val outcome = cascade(
+            lookup = {
+                lookupCalls += 1
+                listOf(cachedMatch)
+            },
+        ).identify(
+            ocrCandidates = emptyList(),
+            embeddedTags = embedded,
+            networkEnabled = true,
+            fingerprintEnabled = false,
+            acoustIdConfigured = false,
+            explicitRun = true,
+        )
+
+        assertEquals(1, lookupCalls)
+        assertEquals("Get Lucky", outcome.tag.title)
+        assertEquals("Old Album", outcome.tag.album)
+        assertEquals("2013", outcome.tag.year)
+        assertEquals(IdentificationSource.EMBEDDED_TAGS, outcome.sources[TagField.TITLE])
+        assertTrue(outcome.usedEmbeddedTags)
+    }
+
     private fun cascade(
         lookup: suspend (LookupSeed) -> List<MetadataMatch> = { emptyList() },
         fingerprintLookup: suspend (FingerprintSeed) -> FingerprintAttempt = { FingerprintAttempt() },

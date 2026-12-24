@@ -83,11 +83,25 @@ class IdentificationCascade(
          * The user corrected the title or artist and asked to search again.
          * These values replace the OCR reading as the lookup seed, and
          * embedded tags no longer short-circuit the run: the user explicitly
-         * asked for a fresh online search with what is on screen.
+         * asked for a fresh online search with what is on screen. A found
+         * match replaces the seed values too, so an unedited suggested field
+         * cannot pin the result.
          */
         manualQuery: LookupSeed? = null,
+        /**
+         * The user explicitly tapped retry, re-ran OCR, or asked for a
+         * fingerprint. Embedded core tags are a useful starting point, not a
+         * verdict, when the user asks for another run.
+         */
+        explicitRun: Boolean = false,
     ): IdentificationOutcome {
-        if (manualQuery == null && embeddedTags != null && embeddedTags.hasCoreTags) {
+        if (
+            !explicitRun &&
+            !forceFingerprint &&
+            manualQuery == null &&
+            embeddedTags != null &&
+            embeddedTags.hasCoreTags
+        ) {
             return IdentificationOutcome(
                 tag = embeddedTags,
                 sources = sourcesOf(embeddedTags),
@@ -154,7 +168,7 @@ class IdentificationCascade(
                     usedFingerprint = true,
                     fingerprintTried = true,
                     fingerprintKeyRejected = keyRejected,
-                    trustMatch = forceFingerprint,
+                    trustMatch = forceFingerprint || manualSeed != null,
                 )
             }
         }
@@ -179,6 +193,7 @@ class IdentificationCascade(
                         usedFingerprint = false,
                         fingerprintTried = fingerprintTried,
                         fingerprintKeyRejected = keyRejected,
+                        trustMatch = manualSeed != null,
                     )
                 }
             }
@@ -241,24 +256,20 @@ class IdentificationCascade(
         fingerprintTried: Boolean = false,
         fingerprintKeyRejected: Boolean = false,
         /**
-         * A manual fingerprint run trusts the provider over the text seed, so
-         * OCR-read fields are cleared before merging. Otherwise the merge
-         * keeps the (possibly wrong) on-screen title and the fingerprint only
-         * fills the blanks.
+         * An explicit run trusts the provider over the seed (OCR, embedded or
+         * corrected text), so the match replaces the fields it carries instead
+         * of only filling blanks. Otherwise the merge keeps the on-screen
+         * reading and the match only fills gaps or improves high-confidence
+         * OCR fields.
          */
         trustMatch: Boolean = false,
     ): IdentificationOutcome {
-        val baseTag = if (trustMatch) seed.tag.withoutOcrFields(seed.sources) else seed.tag
-        val baseSources = if (trustMatch) {
-            seed.sources.filterValues { it != IdentificationSource.OCR_LATIN && it != IdentificationSource.OCR_HEBREW }
-        } else {
-            seed.sources
-        }
         val merged = MetadataMerger.merge(
-            base = baseTag,
+            base = seed.tag,
             matches = ranked,
             baseSource = seed.defaultSource,
-            baseFieldSources = baseSources,
+            baseFieldSources = seed.sources,
+            overrideBase = trustMatch,
         )
         return IdentificationOutcome(
             tag = merged.tag,
@@ -270,21 +281,6 @@ class IdentificationCascade(
             fingerprintKeyRejected = fingerprintKeyRejected,
             fingerprintTried = fingerprintTried,
             bestMatch = ranked.firstOrNull(),
-        )
-    }
-
-    private fun TagDraft.withoutOcrFields(
-        sources: Map<TagField, IdentificationSource>,
-    ): TagDraft {
-        fun ocr(field: TagField): Boolean {
-            val source = sources[field] ?: return false
-            return source == IdentificationSource.OCR_LATIN || source == IdentificationSource.OCR_HEBREW
-        }
-        return copy(
-            title = if (ocr(TagField.TITLE)) "" else title,
-            artist = if (ocr(TagField.ARTIST)) "" else artist,
-            album = if (ocr(TagField.ALBUM)) "" else album,
-            albumArtist = if (ocr(TagField.ALBUM_ARTIST)) "" else albumArtist,
         )
     }
 

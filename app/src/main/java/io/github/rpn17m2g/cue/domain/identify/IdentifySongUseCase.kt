@@ -51,6 +51,7 @@ class IdentifySongUseCase(
         forceFingerprint: Boolean = false,
         manualQuery: LookupSeed? = null,
         ocrScript: OcrScript = OcrScript.AUTO,
+        explicitRun: Boolean = false,
     ): SongIdentification = withContext(ioDispatcher) {
         val embedded = embeddedTags ?: readEmbeddedTags(input)
         var candidates: List<OcrCandidate> = emptyList()
@@ -113,6 +114,7 @@ class IdentifySongUseCase(
             trackDurationMs = trackDurationMs,
             forceFingerprint = forceFingerprint,
             manualQuery = manualQuery,
+            explicitRun = explicitRun,
         )
         val timings = StageTimings(
             framesMs = framesMs,

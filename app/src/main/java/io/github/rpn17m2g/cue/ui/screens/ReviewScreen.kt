@@ -480,6 +480,7 @@ private fun ReviewContent(
             onRerunOcr = onRerunOcr,
             onFingerprint = onFingerprint,
             onOpenSettings = onOpenSettings,
+            onApplyMatch = onApplyMatch,
             onOpenMatches = { matchesSheet = true },
             onOpenSearch = { searchSheet = true },
         )
@@ -1349,6 +1350,7 @@ private fun IdentificationCard(
     onRerunOcr: (OcrScript) -> Unit,
     onFingerprint: () -> Unit,
     onOpenSettings: () -> Unit,
+    onApplyMatch: (MetadataMatch) -> Unit,
     onOpenMatches: () -> Unit,
     onOpenSearch: () -> Unit,
 ) {
@@ -1464,6 +1466,13 @@ private fun IdentificationCard(
                         stringResource(match.source.labelRes()),
                     ),
                     score = match.score,
+                )
+                Spacer(Modifier.height(4.dp))
+                ActionChip(
+                    label = stringResource(R.string.review_apply),
+                    icon = Icons.Default.Check,
+                    prominent = true,
+                    onClick = { onApplyMatch(match) },
                 )
             }
         } else if (!state.identifying) {

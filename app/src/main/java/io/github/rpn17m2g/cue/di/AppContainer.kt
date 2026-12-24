@@ -200,6 +200,7 @@ class AppContainer(context: Context) {
         forceFingerprint: Boolean = false,
         manualQuery: LookupSeed? = null,
         ocrScript: OcrScript = OcrScript.AUTO,
+        explicitRun: Boolean = false,
     ): SongIdentification {
         val identification = identifySongUseCase.identify(
             input = input,
@@ -210,6 +211,7 @@ class AppContainer(context: Context) {
             forceFingerprint = forceFingerprint,
             manualQuery = manualQuery,
             ocrScript = ocrScript,
+            explicitRun = explicitRun,
         )
         if (!settings.networkLookups || !settings.enrichmentEnabled) {
             logTimings(input, identification)

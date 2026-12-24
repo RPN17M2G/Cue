@@ -148,6 +148,9 @@ class ReviewViewModel(
 
     private val editedFields = mutableSetOf<TagField>()
 
+    /** Fields whose inline editor is open right now; a result must not replace them. */
+    private val openEditors = mutableSetOf<TagField>()
+
     /** Whether each field was already edited when its inline editor opened. */
     private val editedBeforeEditor = mutableMapOf<TagField, Boolean>()
 
@@ -266,6 +269,7 @@ class ReviewViewModel(
     /** Called when the user saves an inline editor, which settles its flag. */
     fun commitField(field: TagField) {
         editedBeforeEditor.remove(field)
+        openEditors -= field
         _state.update { it.copy(flaggedFields = it.flaggedFields - field) }
     }
 
@@ -279,6 +283,7 @@ class ReviewViewModel(
     fun beginFieldEdit(field: TagField) {
         editedBeforeEditor[field] = field in editedFields
         editedFields += field
+        openEditors += field
     }
 
     /**
@@ -291,6 +296,7 @@ class ReviewViewModel(
         value: String,
         source: IdentificationSource?,
     ) {
+        openEditors -= field
         val wasEdited = editedBeforeEditor.remove(field) ?: (field in editedFields)
         if (wasEdited) editedFields += field else editedFields -= field
         _state.update { current ->
@@ -306,31 +312,50 @@ class ReviewViewModel(
     }
 
     fun retryIdentification() {
-        startIdentification(forceFingerprint = false, manualQuery = editedQuery())
+        val query = editedQuery()
+        val videoOcrRerun = query == null && _state.value.input?.kind == InputKind.VIDEO
+        startIdentification(
+            forceFingerprint = false,
+            manualQuery = query,
+            explicitRun = true,
+            editRelease = if (videoOcrRerun) {
+                ReviewDraftPolicy.EditRelease.ALWAYS
+            } else {
+                ReviewDraftPolicy.EditRelease.ON_MATCH
+            },
+        )
     }
 
     /**
      * Re-reads the frames with one engine. The automatic choice is usually
      * right, but a Hebrew screen in an English app can lose to the player's
      * English chrome, and only the user knows which script is on screen. A
-     * forced scan ignores an edited title: the point is to see what the frames
-     * say, not to search the text again.
+     * forced scan ignores an edited title as the lookup seed: the point is to
+     * see what the frames say, so its reading replaces the old fields.
      */
     fun rerunOcr(script: OcrScript) {
         startIdentification(
             forceFingerprint = false,
             manualQuery = null,
             ocrScript = script,
+            explicitRun = true,
+            editRelease = ReviewDraftPolicy.EditRelease.ALWAYS,
         )
     }
 
     /**
      * The manual audio-fingerprint action. It runs before the text lookup
-     * instead of after it, so it can replace a wrong OCR guess; the text
-     * lookup still runs when the fingerprint has no answer.
+     * instead of after it, so it can replace a wrong OCR or embedded guess;
+     * the text lookup still runs when the fingerprint has no answer. A found
+     * match replaces the fields the user had edited before asking.
      */
     fun fingerprintLookup() {
-        startIdentification(forceFingerprint = true, manualQuery = editedQuery())
+        startIdentification(
+            forceFingerprint = true,
+            manualQuery = editedQuery(),
+            explicitRun = true,
+            editRelease = ReviewDraftPolicy.EditRelease.ON_MATCH,
+        )
     }
 
     /**
@@ -397,14 +422,22 @@ class ReviewViewModel(
         forceFingerprint: Boolean,
         manualQuery: LookupSeed?,
         ocrScript: OcrScript = OcrScript.AUTO,
+        explicitRun: Boolean = false,
+        editRelease: ReviewDraftPolicy.EditRelease = ReviewDraftPolicy.EditRelease.KEEP,
     ) {
         if (_state.value.identifying) return
+        // Snapshot only what was locked before this request: edits made while
+        // it runs stay protected from a result that predates them.
+        val locksAtStart = editedFields.toSet()
         identifyJob?.cancel()
         identifyJob = viewModelScope.launch {
             identifyNow(
                 forceFingerprint = forceFingerprint,
                 manualQuery = manualQuery,
                 ocrScript = ocrScript,
+                explicitRun = explicitRun,
+                locksAtStart = locksAtStart,
+                editRelease = editRelease,
             )
         }
     }
@@ -418,22 +451,14 @@ class ReviewViewModel(
      * its release, and sending the old album would pin it as a manual value
      * and stop the match from filling the right one.
      */
-    private fun editedQuery(): LookupSeed? {
-        if (!editedIdentityFields()) return null
-        val draft = _state.value.draft
-        val title = draft.title.trim()
-        if (title.isEmpty()) return null
-        return LookupSeed(
-            title = title,
-            artist = draft.artist.trim().takeIf { it.isNotEmpty() },
-            durationMs = _state.value.durationMs,
-        )
-    }
+    private fun editedQuery(): LookupSeed? = ReviewDraftPolicy.manualQuery(
+        current = _state.value.draft,
+        editedFields = editedFields,
+        durationMs = _state.value.durationMs,
+    )
 
-    private fun editedIdentityFields(): Boolean = editedFields.any(::isIdentityField)
-
-    private fun isIdentityField(field: TagField): Boolean =
-        field == TagField.TITLE || field == TagField.ARTIST
+    private fun editedIdentityFields(): Boolean =
+        editedFields.any(ReviewDraftPolicy::isIdentityField)
 
     fun search(query: String) {
         val term = query.trim()
@@ -576,7 +601,8 @@ class ReviewViewModel(
                 searchResults = current.searchResults - match,
                 flaggedFields = flagged,
                 errorRes = null,
-                editedTitleOrArtist = (editedFields + appliedFields).any(::isIdentityField),
+                editedTitleOrArtist = (editedFields + appliedFields)
+                    .any(ReviewDraftPolicy::isIdentityField),
             )
         }
         editedFields += appliedFields
@@ -781,6 +807,9 @@ class ReviewViewModel(
         forceFingerprint: Boolean = false,
         manualQuery: LookupSeed? = null,
         ocrScript: OcrScript = OcrScript.AUTO,
+        explicitRun: Boolean = false,
+        locksAtStart: Set<TagField> = emptySet(),
+        editRelease: ReviewDraftPolicy.EditRelease = ReviewDraftPolicy.EditRelease.KEEP,
     ) {
         val input = _state.value.input ?: return
         val generation = ++identifyGeneration
@@ -806,6 +835,7 @@ class ReviewViewModel(
                 forceFingerprint = forceFingerprint,
                 manualQuery = manualQuery,
                 ocrScript = ocrScript,
+                explicitRun = explicitRun,
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -830,6 +860,15 @@ class ReviewViewModel(
                 )
             }
             return
+        }
+        val released = ReviewDraftPolicy.locksToRelease(
+            locksAtStart = locksAtStart,
+            openEditors = openEditors,
+            hasMatch = result.outcome.bestMatch != null,
+            release = editRelease,
+        )
+        if (released.isNotEmpty()) {
+            editedFields.removeAll(released)
         }
         applyIdentification(result, preserveOcr = manualQuery != null)
         applyAutoArtwork(result, generation)
@@ -926,6 +965,7 @@ class ReviewViewModel(
                 fingerprintTried = result.outcome.fingerprintTried,
                 usedFingerprint = result.outcome.usedFingerprint,
                 trackDurationMs = result.trackDurationMs ?: current.trackDurationMs,
+                editedTitleOrArtist = editedIdentityFields(),
             )
         }
     }
@@ -936,76 +976,14 @@ class ReviewViewModel(
         identifiedSources: Map<TagField, IdentificationSource>,
         sources: MutableMap<TagField, IdentificationSource>,
         applied: MutableSet<TagField>,
-    ): TagDraft {
-        fun text(field: TagField, currentValue: String, identifiedValue: String): String {
-            if (field in editedFields || identifiedValue.isBlank()) return currentValue
-            identifiedSources[field]?.let { sources[field] = it }
-            applied += field
-            return identifiedValue
-        }
-
-        fun optional(field: TagField, currentValue: String?, identifiedValue: String?): String? {
-            if (field in editedFields || identifiedValue.isNullOrBlank()) return currentValue
-            identifiedSources[field]?.let { sources[field] = it }
-            applied += field
-            return identifiedValue
-        }
-
-        fun <T> optionalValue(field: TagField, currentValue: T?, identifiedValue: T?): T? {
-            if (field in editedFields || identifiedValue == null) return currentValue
-            identifiedSources[field]?.let { sources[field] = it }
-            applied += field
-            return identifiedValue
-        }
-
-        val lyricsApplied = TagField.LYRICS !in editedFields &&
-            !identified.lyrics.isNullOrBlank()
-        val syncedLyrics = if (lyricsApplied) identified.syncedLyrics else current.syncedLyrics
-
-        return current.copy(
-            title = text(TagField.TITLE, current.title, identified.title),
-            artist = text(TagField.ARTIST, current.artist, identified.artist),
-            album = text(TagField.ALBUM, current.album, identified.album),
-            albumArtist = text(
-                TagField.ALBUM_ARTIST,
-                current.albumArtist,
-                identified.albumArtist,
-            ),
-            year = optional(TagField.YEAR, current.year, identified.year),
-            genre = optional(TagField.GENRE, current.genre, identified.genre),
-            trackNumber = optionalValue(
-                TagField.TRACK_NUMBER,
-                current.trackNumber,
-                identified.trackNumber,
-            ),
-            artwork = optionalValue(TagField.ARTWORK, current.artwork, identified.artwork),
-            lyrics = optional(TagField.LYRICS, current.lyrics, identified.lyrics),
-            syncedLyrics = syncedLyrics,
-            bpm = optionalValue(TagField.BPM, current.bpm, identified.bpm),
-            isrc = optional(TagField.ISRC, current.isrc, identified.isrc),
-            label = optional(TagField.LABEL, current.label, identified.label),
-            replayGainDb = optionalValue(
-                TagField.REPLAY_GAIN,
-                current.replayGainDb,
-                identified.replayGainDb,
-            ),
-            recordingMbid = optional(
-                TagField.MUSICBRAINZ,
-                current.recordingMbid,
-                identified.recordingMbid,
-            ),
-            releaseMbid = optional(
-                TagField.MUSICBRAINZ,
-                current.releaseMbid,
-                identified.releaseMbid,
-            ),
-            artistMbid = optional(
-                TagField.MUSICBRAINZ,
-                current.artistMbid,
-                identified.artistMbid,
-            ),
-        )
-    }
+    ): TagDraft = ReviewDraftPolicy.mergeIdentified(
+        current = current,
+        identified = identified,
+        identifiedSources = identifiedSources,
+        lockedFields = editedFields,
+        sources = sources,
+        applied = applied,
+    )
 
     private fun embeddedSources(tag: TagDraft): Map<TagField, IdentificationSource> = buildMap {
         if (tag.title.isNotBlank()) put(TagField.TITLE, IdentificationSource.EMBEDDED_TAGS)

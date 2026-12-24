@@ -19,6 +19,12 @@ data class TagMergeResult(
  * [MIN_ARTIST_SIMILARITY]. A high-confidence match may replace fields currently
  * sourced from OCR, because the online result is more trustworthy than a noisy
  * reading. Manual and embedded-tag values are never replaced.
+ *
+ * [overrideBase] is for an explicit user request — a search seeded with the
+ * user's corrected text, or a manual fingerprint lookup. In that mode a match
+ * replaces the base values it actually carries, whatever their source, so a
+ * stale OCR artist or old embedded tag cannot pin the result; fields the match
+ * does not carry still keep their base value.
  */
 object MetadataMerger {
 
@@ -31,6 +37,7 @@ object MetadataMerger {
         matches: List<MetadataMatch>,
         baseSource: IdentificationSource = IdentificationSource.MANUAL,
         baseFieldSources: Map<TagField, IdentificationSource> = emptyMap(),
+        overrideBase: Boolean = false,
     ): TagMergeResult {
         val best = matches.maxByOrNull { it.score }
         val sources = linkedMapOf<TagField, IdentificationSource>()
@@ -49,7 +56,10 @@ object MetadataMerger {
         ): T? {
             if (baseValue != null && !isBlank(baseValue)) {
                 val currentSource = baseSourceOf(field)
-                if (highConfidence && isOcr(currentSource) && matchValue != null && !isBlank(matchValue)) {
+                val matchHasValue = matchValue != null && !isBlank(matchValue)
+                val replaces = matchHasValue &&
+                    (overrideBase || (highConfidence && isOcr(currentSource)))
+                if (replaces) {
                     sources[field] = matchSource()
                     return matchValue
                 }

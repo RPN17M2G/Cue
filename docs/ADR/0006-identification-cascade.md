@@ -36,6 +36,13 @@ enrichment after a confident match.
 Offline or no-match never blocks the flow: Review shows the best available data
 (with raw OCR text and a retry action).
 
+The embedded-tag short circuit applies to the first automatic pass only. When
+the user explicitly asks for another run — re-running OCR, searching again with
+corrected text, or using the fingerprint — the request bypasses that shortcut,
+and a found match replaces the fields it carries (including old embedded tags or
+corrected seed text). A user-chosen cover or lyrics and a field whose editor is
+open stay untouched.
+
 ## Consequences
 
 - Best available identification for each input type, improving automatically when

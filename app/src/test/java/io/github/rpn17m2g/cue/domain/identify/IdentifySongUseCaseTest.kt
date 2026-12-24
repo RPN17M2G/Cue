@@ -117,6 +117,53 @@ class IdentifySongUseCaseTest {
     }
 
     @Test
+    fun `manual fingerprint bypasses embedded core tags`() = runTest {
+        val extractor = FakeFrameExtractor(failure = IllegalStateException("must not run"))
+        val useCase = useCase(extractor = extractor)
+        val embedded = TagDraft(
+            title = "Old Tag",
+            artist = "Old Artist",
+            album = "Old Album",
+        )
+        var fingerprintCalls = 0
+        val cascade = IdentificationCascade(
+            lookup = { emptyList() },
+            fingerprintLookup = {
+                fingerprintCalls += 1
+                FingerprintAttempt(
+                    listOf(
+                        MetadataMatch(
+                            title = "Get Lucky",
+                            artist = "Daft Punk",
+                            album = "Random Access Memories",
+                            source = IdentificationSource.FINGERPRINT,
+                            score = 0.9,
+                        ),
+                    ),
+                )
+            },
+        )
+
+        val result = useCase.identify(
+            input = mp3Input(),
+            embeddedTags = embedded,
+            settings = settings.copy(
+                fingerprintEnabled = true,
+                acoustIdKey = "test-key-1234",
+            ),
+            preferHebrew = false,
+            cascade = cascade,
+            forceFingerprint = true,
+            explicitRun = true,
+        )
+
+        assertEquals(1, fingerprintCalls)
+        assertEquals("Get Lucky", result.outcome.tag.title)
+        assertEquals("Daft Punk", result.outcome.tag.artist)
+        assertEquals(IdentificationSource.FINGERPRINT, result.outcome.sources[TagField.TITLE])
+    }
+
+    @Test
     fun `embedded tags are read when the caller has none`() = runTest {
         val embedded = TagDraft(
             title = "Get Lucky",
